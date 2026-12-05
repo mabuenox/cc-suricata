@@ -35,7 +35,7 @@ const k = (n) => n == null ? '' : n >= 1000 ? `${Math.round(n / 1000)}k` : Strin
 const dur = (ms) => { const s = Math.max(0, Math.round(ms / 1000)); return s < 60 ? `${s} s` : s < 3600 ? `${Math.round(s / 60)} min` : `${(s / 3600).toFixed(s < 36000 ? 1 : 0)} h` }
 const sinceOf = (s) => s.status === 'closed' ? s.updatedAt : s.status === 'busy' ? s.lastPrompt?.at ?? s.statusSince : s.status === 'background' ? s.background[0]?.at ?? s.updatedAt : s.status === 'waiting' ? s.updatedAt : s.statusSince ?? s.updatedAt
 const modelOf = (s) => s.model?.split('-')[1] ?? ''
-const SRC = { 'claude-desktop': 'Desktop', 'claude-vscode': 'VS Code', 'sdk-py': 'SDK', 'sdk-ts': 'SDK' }
+const SRC = { cli: 'CLI', 'claude-desktop': 'Desktop', 'claude-vscode': 'VS Code', 'sdk-py': 'SDK', 'sdk-ts': 'SDK' }
 const src = (s) => SRC[s.entrypoint] ? `<span class="src">${SRC[s.entrypoint]}</span>` : ''
 const firstLine = (t) => (t ?? '').split('\n').find((l) => l.trim())?.replace(/[*`_#]/g, '') ?? ''
 // shortcut: the context window is not in the data; above 200k, 1M is assumed.
@@ -46,29 +46,38 @@ const gauge = (ctx) => {
 }
 const time = (ms) => new Date(ms).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })
 const PAUSE = 3600e3 // a wait longer than an hour is a pause: not counted as waiting, drawn shortened
-const timeline = (ev, s) => {
+const timeline = (ev, s, turnDurations = []) => {
   if (!ev) return '<span class="prompt">Loading…</span>'
   const segs = []
   let open = null
   const close = (to) => { if (open && to > open.from) segs.push({ ...open, to, d: to - open.from }); open = null }
-  for (const [at, kind] of ev) { close(at); open = { kind: kind === 'p' ? 'work' : 'wait', from: at } }
+  for (const [at, kind] of ev) {
+    if (kind === 'c') { const was = open?.kind; close(at); segs.push({ kind: 'compact', from: at, d: 0 }); if (was) open = { kind: was, from: at }; continue } // a compaction is a mark, not a segment
+    close(at)
+    open = { kind: kind === 'p' ? 'work' : 'wait', from: at }
+  }
   if (s.status !== 'closed') close(Date.now())
   if (!segs.length) return '<span class="prompt">No turns yet</span>'
   let work = 0, wait = 0, pauses = 0
   for (const g of segs) { if (g.kind === 'work') work += g.d; else if (g.d > PAUSE) pauses++; else wait += g.d }
-  const bar = segs.map((g) => { const pause = g.kind === 'wait' && g.d > PAUSE; return `<i class="${g.kind}${pause ? ' pause' : ''}" style="flex:${pause ? PAUSE / 4 : g.d}" title="${pause ? 'Pause' : g.kind === 'work' ? 'Working' : 'Waiting for you'} ${dur(g.d)} · from ${time(g.from)}"></i>` }).join('')
+  const bar = segs.map((g) => { if (g.kind === 'compact') return `<i class="compact" title="Context compacted · ${time(g.from)}"></i>`; const pause = g.kind === 'wait' && g.d > PAUSE; return `<i class="${g.kind}${pause ? ' pause' : ''}" style="flex:${pause ? PAUSE / 4 : g.d}" title="${pause ? 'Pause' : g.kind === 'work' ? 'Working' : 'Waiting for you'} ${dur(g.d)} · from ${time(g.from)}"></i>` }).join('')
   const pct = Math.round((work / (work + wait || 1)) * 100)
-  return `<div class="tl">${bar}</div><div class="tlsum">${segs.filter((g) => g.kind === 'work').length} turns · <b class="work">working ${dur(work)}</b> (${pct} %) · <b class="wait">waiting for you ${dur(wait)}</b>${pauses ? ` · ${pauses} ${pauses === 1 ? 'pause' : 'pauses'}` : ''}</div>`
+  const compactions = segs.filter((g) => g.kind === 'compact').length
+  const measured = turnDurations.map(([, ms]) => ms) // what Claude Code timed per turn, where the bar above is wall-clock between records
+  return `<div class="tl">${bar}</div><div class="tlsum">${segs.filter((g) => g.kind === 'work').length} turns · <b class="work">working ${dur(work)}</b> (${pct} %) · <b class="wait">waiting for you ${dur(wait)}</b>${pauses ? ` · ${pauses} ${pauses === 1 ? 'pause' : 'pauses'}` : ''}${compactions ? ` · <b class="compact">${compactions} ${compactions === 1 ? 'compaction' : 'compactions'}</b>` : ''}${measured.length ? `<br>Model time ${dur(measured.reduce((a, b) => a + b, 0))} over ${measured.length} timed turns · longest ${dur(Math.max(...measured))}` : ''}</div>`
 }
-const closedEvents = new Map() // sessionId -> events of a closed session, fetched when opened
-const eventsOf = (s) => {
-  if (s.status !== 'closed') return s.events
-  if (!closedEvents.has(s.sessionId)) {
-    closedEvents.set(s.sessionId, null)
-    fetch(`/timeline?id=${s.sessionId}`).then((r) => r.json()).then((ev) => { closedEvents.set(s.sessionId, ev); render() })
+const NO_DETAILS = { events: null, turnDurations: [], answers: [], cost: null, tools: [] } // while /timeline is on its way
+const closedDetails = new Map() // sessionId -> { events, turnDurations, cost, tools } of a closed session, fetched when opened
+const detailsOf = (s) => {
+  if (s.status !== 'closed') return s
+  if (!closedDetails.has(s.sessionId)) {
+    closedDetails.set(s.sessionId, null)
+    fetch(`/timeline?id=${s.sessionId}`).then((r) => r.json()).then((d) => { closedDetails.set(s.sessionId, d); render() })
   }
-  return closedEvents.get(s.sessionId)
+  return closedDetails.get(s.sessionId) ?? NO_DETAILS
 }
+// The summary Claude Code writes a few minutes after a turn ends while you are away: what the session is at, better than the last answer's first line.
+const awayText = (s) => (s.away && (!s.lastAnswer || s.away.at > s.lastAnswer.at) ? s.away.text : null)
 const pill = (s) => `<span class="pill ${CLASS[s.status]}">${ICON[s.status]}${WORD[s.status]}</span>`
 // "Now" column: question, tool in progress, background tasks and agents, or the first line of the last answer.
 const doing = (s) => {
@@ -79,8 +88,10 @@ const doing = (s) => {
   if (s.status === 'waiting') return esc(s.waitingQuestion)
   if (s.status === 'background') return `${extras.join('')}${esc(s.background[0].label)}`
   if (s.status === 'busy') return `${s.currentTool ? `<code>${esc(s.currentTool)}</code>` : ''}${extras.join('')}${esc(firstLine(s.lastAnswer?.text)) || (s.currentTool ? '' : 'Thinking')}`
-  return `${extras.join('')}${esc(firstLine(s.lastAnswer?.text))}`
+  return `${extras.join('')}${awayText(s) ? `<span class="away">${esc(firstLine(awayText(s)))}</span>` : esc(firstLine(s.lastAnswer?.text))}`
 }
+
+const prLink = (s) => (s.pr?.url.startsWith('https://') ? `<a class="pr" href="${esc(s.pr.url)}" target="_blank" rel="noopener" title="${esc(s.pr.repo ?? '')}">#${esc(String(s.pr.number))}</a>` : '')
 
 let sessions = []
 let findings = [] // facts worth a look, most urgent first, each pointing at a session
@@ -95,7 +106,7 @@ const subject = (s) => s.title ?? s.name ?? s.cwd
 const row = (s) => `
   <div class="row ${CLASS[s.status]}${s.sessionId === selectedId ? ' selected' : ''}" role="option" aria-selected="${s.sessionId === selectedId}" tabindex="0" data-id="${s.sessionId}" title="${esc(s.cwd)}">
     ${ICON[s.status]}
-    <span class="who"><span class="name">${esc(subject(s))}${src(s)}</span><span class="branch">${s.title && s.name !== s.title ? `${esc(s.name)} · ` : ''}${place(s)}</span></span>
+    <span class="who"><span class="name">${esc(subject(s))}${src(s)}</span><span class="branch">${s.title && s.name !== s.title ? `${esc(s.name)} · ` : ''}${place(s)}${s.pr ? ` · ${prLink(s)}` : ''}</span></span>
     <span class="doing">${doing(s)}</span>
     <span class="run"><b>${esc(modelOf(s))}</b>${esc(s.permissionMode ?? '')}</span>
     ${gauge(s.contextTokens)}
@@ -105,17 +116,42 @@ const row = (s) => `
     <span class="num r"><b>${dur(Date.now() - new Date(sinceOf(s)))}</b></span>
   </div>`
 
-const peek = (s) => `
+const usd = (n) => (n < 10 ? `$${n.toFixed(2)}` : `$${Math.round(n)}`)
+const costSection = (c) => `<section><h3>Cost so far</h3><div class="stats"><b>${usd(c.usd)}</b> · API ${dur(c.apiMs)} · tools ${dur(c.toolMs)} · <span class="add">+${c.linesAdded}</span> <span class="del">−${c.linesRemoved}</span> lines</div>${c.models.length > 1 ? `<div class="stats dim">${c.models.map((m) => `${esc(modelOf(m))} ${usd(m.usd)}`).join(' · ')}</div>` : ''}</section>`
+// One phase per prompt (its first line, from history.jsonl) and one per answer that ended a turn (its first line, from the transcript),
+// in time order; the date only when it changes.
+// Claude Code's mark: the orange asterisk. Eight rays from the centre.
+const CLAUDE = '<svg viewBox="0 0 16 16" aria-hidden="true" stroke="#d97757" stroke-width="2.2" stroke-linecap="round"><path d="M8 1.5v13M1.5 8h13M3.4 3.4l9.2 9.2M12.6 3.4l-9.2 9.2"/></svg>'
+const PERSON = '<svg viewBox="0 0 14 14" aria-hidden="true"><circle cx="7" cy="4.5" r="2.6" fill="currentColor"/><path d="M2 13c0-3 2.2-4.6 5-4.6s5 1.6 5 4.6z" fill="currentColor"/></svg>'
+const phasesSection = (phases, answers = []) => {
+  if (!phases.length) return ''
+  const all = [...phases.map((t) => ({ ...t, who: 'you' })), ...answers.map(([at, text]) => ({ at, text, who: 'claude' }))].sort((a, b) => a.at - b.at)
+  let day = ''
+  const items = all.map((t) => {
+    const d = new Date(t.at).toLocaleDateString('en-GB', { day: '2-digit', month: 'short' })
+    const date = d === day ? '' : `<em>${d}</em>`
+    day = d
+    return `<li class="${t.who}">${date}<i title="${t.who === 'you' ? 'You' : 'Claude'}">${t.who === 'you' ? PERSON : CLAUDE}</i><time>${time(t.at)}</time><span>${esc(t.text)}</span></li>`
+  })
+  return `<section><h3>Turns <span class="count">${phases.length}</span></h3><ol class="turns">${items.join('')}</ol></section>`
+}
+const toolsSection = (tools) => `<section><h3>Tools used</h3><div class="chips">${tools.map((t) => `<span>${esc(t.replace(/^mcp__(.+?)__/, '$1 · '))}</span>`).join('')}</div></section>`
+
+const peek = (s, d = detailsOf(s)) => `
   <div class="head">${pill(s)}<h1>${esc(subject(s))}</h1><button class="close" id="close" title="Close (Esc)" aria-label="Close">×</button></div>
   ${s.waitingQuestion ? `<section><div class="question">${esc(s.waitingQuestion)}</div></section>` : ''}
   ${s.status === 'closed' ? `<section><h3>Resume<button class="copy" id="copy">copy</button></h3><pre class="cmd"><code class="language-bash">cd "${esc(s.cwd)}"
 claude --resume ${esc(s.sessionId)}</code></pre></section>` : ''}
-  <section><h3>Timeline</h3>${timeline(eventsOf(s), s)}</section>
+  ${awayText(s) ? `<section><h3>Where you left it</h3><div class="away">${esc(awayText(s))}</div></section>` : ''}
+  <section><h3>Timeline</h3>${timeline(d.events, s, d.turnDurations)}</section>
+  ${d.cost ? costSection(d.cost) : ''}
+  ${phasesSection(s.phases ?? [], d.answers)}
   ${s.background.length ? `<section><h3>In background</h3>${s.background.map((b) => b.tool === 'Agent' ? `<div class="cmd">Agent: ${esc(b.label)}</div>` : `<pre class="cmd"><code class="language-bash">${esc(b.label)}</code></pre>`).join('')}</section>` : ''}
   <section><h3>Last answer</h3><div class="md">${s.lastAnswer ? md(s.lastAnswer.text) : '<span class="prompt">No answer yet</span>'}</div></section>
   <section><h3>Your last prompt</h3><div class="prompt">${esc(s.lastPrompt?.text ?? '')}</div></section>
   ${s.editedFiles.length ? `<section><h3>Edited files</h3><ul class="files">${s.editedFiles.map((f) => `<li><a href="#" data-file="${esc(f)}" title="Open in VS Code">${esc(f)}<span>open</span></a></li>`).join('')}</ul></section>` : ''}
-  <section><h3>Folder</h3><span class="path">${esc(s.cwd)}</span></section>`
+  ${d.tools.length ? toolsSection(d.tools) : ''}
+  <section><h3>Folder</h3><span class="path">${esc(s.cwd)}</span>${s.pr ? `<div class="stats">Pull request ${prLink(s)} <span class="dim">${esc(s.pr.url)}</span></div>` : ''}</section>`
 
 // Session titles and names in the summary become links to the row: the text answers "which one" by itself.
 const linkNames = (text) => {
@@ -150,7 +186,7 @@ function render() {
   const pending = count(GROUPS[0]) + count(GROUPS[1])
   document.title = `${pending ? `(${pending}) ` : ''}Claude Code Suricata`
   document.getElementById('totals').innerHTML = GROUPS.slice(0, 3).map((g) => { const n = count(g); return `<span class="${n ? '' : 'zero'}"><b>${n}</b>${n === 1 ? g.one : g.many}</span>` }).join('')
-  const cols = '<div class="cols"><span></span><span>Session</span><span>Now</span><span>Model</span><span>Context</span><span class="r">Open</span><span class="r" title="Your prompts / model turns">Prompts</span><span class="r">Tokens</span><span class="r">Since</span></div>'
+  const cols = '<div class="cols"><span></span><span>Session<i class="grip" title="Drag to resize, double-click to reset"></i></span><span>Now</span><span>Model</span><span>Context</span><span class="r">Open</span><span class="r" title="Your prompts / model turns">Prompts</span><span class="r">Tokens</span><span class="r">Since</span></div>'
   document.getElementById('list').innerHTML = sorted.length
     ? cols + GROUPS.map((g) => { const rows = sorted.filter((s) => g.statuses.includes(s.status)); return rows.length ? `<h2 class="${CLASS[g.statuses[0]]}">${found && g.label === 'Recent' ? 'Closed' : g.label} <span>${rows.length}</span></h2>${rows.map(row).join('')}` : '' }).join('')
     : found ? '<div class="empty"><div><b>Nothing found</b>No prompt contains that text.</div></div>'
@@ -161,7 +197,10 @@ function render() {
   const aside = document.getElementById('peek')
   aside.hidden = !open
   if (open) {
+    const keep = aside.dataset.id === s.sessionId ? aside.scrollTop : 0 // a refresh redraws the same panel: where you were, not the top
     aside.innerHTML = peek(s)
+    aside.dataset.id = s.sessionId
+    aside.scrollTop = keep
     if (window.hljs) aside.querySelectorAll('pre code').forEach((el) => hljs.highlightElement(el))
   }
 }
@@ -169,6 +208,29 @@ function render() {
 const list = document.getElementById('list')
 const select = (id, open) => { selectedId = id; if (open !== undefined) peekOpen = open; render(); list.querySelector('.row.selected')?.scrollIntoView({ block: 'nearest' }) }
 list.addEventListener('click', (e) => { const el = e.target.closest('.row'); if (el) select(el.dataset.id, true) })
+
+// The Session column is resizable: drag the grip in its header. The width lives in `--session` (a px value over the
+// stylesheet's default) and in localStorage; double-click forgets it. The header is re-rendered, so the listener sits on the list.
+const SESSION_COL = 'sessionCol'
+const setSessionCol = (px) => {
+  if (px) document.documentElement.style.setProperty('--session', `${px}px`)
+  else document.documentElement.style.removeProperty('--session')
+  try { px ? localStorage.setItem(SESSION_COL, px) : localStorage.removeItem(SESSION_COL) } catch {}
+}
+try { setSessionCol(Number(localStorage.getItem(SESSION_COL)) || 0) } catch {}
+list.addEventListener('dblclick', (e) => { if (e.target.matches('.grip')) setSessionCol(0) })
+list.addEventListener('pointerdown', (e) => {
+  if (!e.target.matches('.grip')) return
+  const cell = e.target.parentElement
+  const start = { x: e.clientX, width: cell.getBoundingClientRect().width }
+  const max = list.clientWidth - 420 // leaves room for Now and the fixed columns
+  const move = (ev) => setSessionCol(Math.round(Math.min(max, Math.max(160, start.width + ev.clientX - start.x))))
+  const up = () => { document.removeEventListener('pointermove', move); document.removeEventListener('pointerup', up); document.body.classList.remove('resizing') }
+  document.addEventListener('pointermove', move)
+  document.addEventListener('pointerup', up)
+  document.body.classList.add('resizing')
+  e.preventDefault()
+})
 document.getElementById('insights').addEventListener('click', (e) => {
   const el = e.target.closest('[data-id]')
   if (el) { if (found) { q.value = ''; found = null } select(el.dataset.id, true) } // a finding points at a live session: leave the search
@@ -208,7 +270,7 @@ q.addEventListener('keydown', (e) => { if (e.key === 'Escape') { q.value = ''; f
 
 const live = document.getElementById('live')
 const es = new EventSource('/events')
-es.onmessage = (e) => { const d = JSON.parse(e.data); sessions = [...d.sessions, ...d.recent]; findings = d.findings ?? []; for (const s of d.sessions) closedEvents.delete(s.sessionId); live.textContent = 'live'; live.classList.remove('off'); render(); search(); requestSummary() }
+es.onmessage = (e) => { const d = JSON.parse(e.data); sessions = [...d.sessions, ...d.recent]; findings = d.findings ?? []; for (const s of d.sessions) closedDetails.delete(s.sessionId); live.textContent = 'live'; live.classList.remove('off'); render(); search(); requestSummary() }
 es.onerror = () => { live.textContent = 'offline'; live.classList.add('off') }
 const tick = () => { document.getElementById('clock').textContent = new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }); if (sessions.length) render() }
 setInterval(tick, 30000)
